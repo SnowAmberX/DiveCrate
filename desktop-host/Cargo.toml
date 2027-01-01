@@ -1,0 +1,30 @@
+[package]
+name = "divecrate-host"
+version = "0.4.0"
+license = "GPL-3.0-only"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[dependencies]
+anyhow = "1"
+divecrate = { path = ".." }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+strip = "symbols"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+
+[profile.release.package.sha2]
+opt-level = 3

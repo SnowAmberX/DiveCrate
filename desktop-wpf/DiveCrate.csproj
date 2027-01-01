@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PlatformTarget>x64</PlatformTarget>
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <PublishTrimmed>false</PublishTrimmed>
+    <EnableSingleFileAnalyzer>false</EnableSingleFileAnalyzer>
+    <Version>0.4.0</Version>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets/DiveCrate.ico</ApplicationIcon>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <DebugType>embedded</DebugType>
+    <DefineConstants Condition="'$(DesktopTests)' == 'true'">$(DefineConstants);DESKTOP_TESTS</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Remove="Assets/**" />
+    <Resource Include="Assets/**" />
+  </ItemGroup>
+  <Target Name="ValidateDesktopHost" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(Configuration)' == 'Release' And '$(HostPath)' == ''"
+           Text="Release requires -p:HostPath=&lt;absolute path to divecrate-host.exe&gt;." />
+    <Error Condition="'$(HostPath)' != '' And (!$([System.IO.Path]::IsPathFullyQualified('$(HostPath)')) Or !Exists('$(HostPath)'))"
+           Text="HostPath must be the absolute path of an existing desktop host." />
+  </Target>
+  <Target Name="EmbedDesktopHost" BeforeTargets="AssignTargetPaths" Condition="'$(HostPath)' != ''">
+    <GetFileHash Files="$(HostPath)" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="DesktopHostHash" />
+    </GetFileHash>
+    <WriteLinesToFile File="$(IntermediateOutputPath)divecrate-host.sha256" Lines="$(DesktopHostHash)" Overwrite="true"
+                      WriteOnlyWhenDifferent="true" Encoding="ASCII" />
+    <ItemGroup>
+      <EmbeddedResource Include="$(HostPath)" LogicalName="DiveCrate.Host.exe" />
+      <EmbeddedResource Include="$(IntermediateOutputPath)divecrate-host.sha256" LogicalName="DiveCrate.Host.sha256" />
+    </ItemGroup>
+  </Target>
+  <Target Name="RequireProductionForPublish" BeforeTargets="PrepareForPublish">
+    <Error Condition="'$(NoBuild)' == 'true'"
+           Text="Publish requires a fresh Release build. Remove --no-build to prevent publishing a DesktopTests build." />
+    <Error Condition="'$(Configuration)' != 'Release' Or '$(DesktopTests)' == 'true'"
+           Text="Publish requires a Release build with DesktopTests disabled." />
+  </Target>
+</Project>

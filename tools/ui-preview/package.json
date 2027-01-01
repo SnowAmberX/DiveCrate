@@ -1,0 +1,11 @@
+{
+  "name": "divecrate-ui-preview",
+  "private": true,
+  "version": "0.4.0",
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "start": "node preview.mjs",
+    "test": "node --test"
+  }
+}

@@ -1,0 +1,276 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing WPF source tag to rehearse from main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: '1.96.0'
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  prepare:
+    name: Resolve tagged source and CI evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      source-sha: ${{ steps.source.outputs.sha }}
+      ci-run: ${{ steps.source.outputs.ci-run }}
+    steps:
+      - name: Validate the release event and tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          NEW_TAG: ${{ github.event.created && !github.event.deleted }}
+        run: |
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            if [[ $GITHUB_REF != refs/heads/main ]]; then
+              printf 'Start a release rehearsal from main.\n' >&2
+              exit 1
+            fi
+            tag=$INPUT_TAG
+          else
+            if [[ $NEW_TAG != true ]]; then
+              printf 'Only a newly pushed version tag can start a release.\n' >&2
+              exit 1
+            fi
+            tag=$GITHUB_REF_NAME
+          fi
+          if [[ ! $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            printf 'Expected a release tag such as v0.4.0.\n' >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve the tagged checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Find complete CI for this exact source and workflow
+        id: source
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! -f desktop-wpf/DiveCrate.csproj ]]; then
+            printf 'This workflow requires a WPF application source tag.\n' >&2
+            exit 1
+          fi
+          sha=$(git rev-parse HEAD)
+          test "$sha" = "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")"
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            test "$sha" = "$(git rev-parse --verify "$GITHUB_SHA^{commit}")"
+            git merge-base --is-ancestor "$sha" refs/remotes/origin/main
+          fi
+          ci_run=
+          if [[ $sha == "$GITHUB_SHA" ]]; then
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&head_sha=$sha" \
+              --jq '.workflow_runs[].id') || runs=
+            for run in $runs; do
+              if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" |
+                 jq -e '[.jobs[] | select(.conclusion == "success") | .name] |
+                        index("Test Windows x64") != null and index("CI required checks") != null' >/dev/null; then
+                ci_run=$run
+                break
+              fi
+            done
+          fi
+          {
+            printf 'sha=%s\n' "$sha"
+            printf 'ci-run=%s\n' "$ci_run"
+          } >> "$GITHUB_OUTPUT"
+          {
+            printf 'Source %s at %s. Tooling at %s.\n\n' "$RELEASE_TAG" "$sha" "$GITHUB_SHA"
+            if [[ -n $ci_run ]]; then
+              printf 'Reusing [CI run %s](%s/%s/actions/runs/%s).\n' "$ci_run" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$ci_run"
+            else
+              printf 'Running the full reusable CI in parallel with package builds.\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    name: Release source tests
+    needs: prepare
+    if: needs.prepare.outputs.ci-run == ''
+    uses: ./.github/workflows/ci.yml
+    with:
+      source-sha: ${{ needs.prepare.outputs.source-sha }}
+
+  package:
+    name: Package Windows x64
+    needs: prepare
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      SOURCE_SHA: ${{ needs.prepare.outputs.source-sha }}
+    steps:
+      - name: Check out pinned scripts and release documentation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check out tagged application source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.tag }}
+          path: app-source
+          persist-credentials: false
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@baa11fbfe1d6520db94683bd5c7a3818018e4309 # v5.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Set up Windows smoke test directory
+        shell: pwsh
+        run: ./tools/setup-windows-ci.ps1
+
+      - name: Build and verify the Windows WPF package
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $source = Join-Path $env:GITHUB_WORKSPACE 'app-source'
+          $output = Join-Path $env:RUNNER_TEMP 'portable'
+          $verification = Join-Path $env:RUNNER_TEMP 'portable-verification'
+          ./tools/package-windows.ps1 -Source $source -Tag $env:RELEASE_TAG -Commit $env:SOURCE_SHA -OutputDirectory $output -VerificationDirectory $verification
+
+      - name: Upload the verified package and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portable-win-x64
+          path: ${{ runner.temp }}/portable/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 7
+
+      - name: Upload verification evidence in the private repository
+        if: ${{ !cancelled() && github.event.repository.private }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verification-win-x64
+          path: ${{ runner.temp }}/portable-verification/
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 7
+
+  assemble:
+    name: Verify all release assets
+    needs: [prepare, test, package]
+    if: always() && !cancelled()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require all tests and package verification
+        shell: bash
+        env:
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          CI_RUN: ${{ needs.prepare.outputs.ci-run }}
+        run: |
+          test "$PREPARE_RESULT" = success
+          test "$PACKAGE_RESULT" = success
+          if [[ -n $CI_RUN ]]; then
+            test "$TEST_RESULT" = skipped
+          else
+            test "$TEST_RESULT" = success
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: portable-*
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Verify the two expected release assets
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: bash tools/release-assets.sh verify "$RELEASE_TAG" "$RUNNER_TEMP/release-assets"
+
+      - name: Sign the verified Windows executable for OTA
+        if: github.event_name == 'push' && github.event.created && !github.event.deleted
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          DIVECRATE_OTA_PRIVATE_KEY: ${{ secrets.DIVECRATE_OTA_PRIVATE_KEY }}
+        run: ./tools/sign-update.ps1 -Tag $env:RELEASE_TAG -Assets (Join-Path $env:RUNNER_TEMP 'release-assets')
+
+      - name: Verify the signed package checksum
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: bash tools/release-assets.sh verify "$RELEASE_TAG" "$RUNNER_TEMP/release-assets"
+
+      - name: Upload the two checked release files together
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-${{ needs.prepare.outputs.tag }}
+          path: ${{ runner.temp }}/release-assets/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 7
+
+  draft:
+    name: Create or continue the unpublished release draft
+    needs: [prepare, assemble]
+    if: github.event_name == 'push' && github.event.created && !github.event.deleted && !cancelled() && needs.prepare.result == 'success' && needs.assemble.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-${{ needs.prepare.outputs.tag }}
+          path: ${{ runner.temp }}/release-assets
+          digest-mismatch: error
+
+      - name: Leave the verified files in an unpublished draft
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source-sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/release-assets.sh draft "$RELEASE_TAG" "$RUNNER_TEMP/release-assets" "$SOURCE_SHA"

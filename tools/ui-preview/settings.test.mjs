@@ -1,0 +1,235 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createSettingsPreview } from './settings.mjs';
+
+function fixture() {
+    const settings = createSettingsPreview();
+    const w = { settings_query: '', dialog: '' };
+    settings.show(w);
+    const run = (command, parameter) => settings.action(w, command, parameter);
+    const accept = () => settings.finish(w, true);
+    const find = key => Array.from(w.form_rows).find(row => row.key === key);
+    const scene = (title) => {
+        run('settings-demo');
+        const selector = find('scene');
+        assert.ok(selector.choices.includes(title));
+        settings.change(w, 'scene', String(selector.choices.indexOf(title)));
+        accept();
+    };
+    return { w, settings, run, accept, find, scene };
+}
+
+test('renders local cards, search results and read-only package defaults', () => {
+    const { w, run, settings } = fixture();
+    assert.match(w.tool_cards[0].body, /已读取 3 份设置/);
+    assert.ok(w.tool_cards.some(item => item.label === '核对上次保存'));
+    w.settings_query = '琥珀黄';
+    settings.show(w);
+    const target = w.tool_cards.find(item => item.command === 'settings-preview');
+    assert.match(target.body, /只读预览/);
+    run(target.command, target.argument);
+    assert.equal(w.form_query, '琥珀黄');
+    assert.equal(w.dialog_accept, '返回');
+    assert.ok(Array.from(w.form_rows).some(row => row.note.includes('只读  琥珀黄')));
+    assert.ok(Array.from(w.form_rows).every(row => !row.editable));
+    settings.finish(w, true);
+    w.settings_query = '完全匹配不到';
+    settings.show(w);
+    assert.ok(w.tool_cards.some(item => item.title === '没有匹配的设置'));
+});
+
+test('keeps unshown edits when searching, refreshing the window, and cancelling confirmation', () => {
+    const { w, settings, run, accept, find } = fixture();
+    run('settings-panel', 'hud');
+    assert.equal(find('hit-feed').kind, 'toggle');
+    assert.equal(find('palette').kind, 'choice');
+    assert.equal(find('markers-alert').kind, 'check');
+    settings.change(w, 'markers-alert', '1');
+    settings.change(w, 'hud-scale', '1.2');
+    assert.equal(find('hud-scale').text, '1.2');
+    settings.change(w, 'squad-label', 'XYDIVE-04');
+    assert.equal(find('squad-label').text, 'XYDIVE-04');
+    settings.filter(w, '配色');
+    assert.equal(find('hud-scale'), undefined);
+    const replacement = { ...w };
+    settings.restore(replacement);
+    assert.equal(replacement.form_query, '配色');
+    settings.filter(w, '');
+    assert.equal(find('hud-scale').text, '1.2');
+    assert.equal(find('markers-alert').checked, true);
+    accept();
+    assert.equal(w.dialog_title, '保存到游戏设置？');
+    settings.finish(w, false);
+    assert.equal(find('hud-scale').text, '1.2');
+    accept();
+    accept();
+    assert.match(w.status, /MOD 设置已保存/);
+    run('settings-panel', 'hud');
+    assert.equal(find('hud-scale').text, '1.2');
+});
+
+test('keeps the draft through invalid inputs and a failed save, then shows a copy receipt', () => {
+    const { w, settings, run, accept, find, scene } = fixture();
+    scene('保存中断 · 保留输入内容');
+    run('settings-panel', 'hud');
+    settings.change(w, 'hud-scale', '19.9');
+    accept();
+    assert.match(w.dialog_warning, /请输入 0.5 至 2/);
+    settings.change(w, 'hud-scale', '1.3');
+    accept();
+    accept();
+    assert.equal(w.dialog_title, '原设置未确认保存');
+    accept();
+    assert.equal(find('hud-scale').text, '1.3');
+    settings.shortcut(w, 0);
+    accept();
+    assert.match(w.dialog_warning, /选择一个文件夹/);
+    settings.folder(w, 'directory');
+    accept();
+    assert.equal(w.dialog_title, '已另存设置副本');
+    assert.match(w.form_rows[0].note, /调整 1 项 · 原设置保持原状/);
+    accept();
+    run('settings-panel', 'hud');
+    assert.equal(find('hud-scale').text, '1.0');
+});
+
+test('offers candidate and missing paths, with a copy-only editor for manual selection', () => {
+    const { w, settings, run, accept, scene } = fixture();
+    scene('找到多个设置目录');
+    assert.equal(w.tool_cards.filter(item => item.command === 'settings-candidate').length, 2);
+    run('settings-candidate', '1');
+    assert.match(w.tool_cards[0].body, /compatdata.*\s已读取 3 份设置。修改可以另存为副本。/);
+    run('settings-panel', 'hud');
+    assert.equal(w.dialog_accept, '另存设置副本');
+    settings.finish(w, false);
+    scene('未找到设置目录');
+    assert.match(w.tool_cards[0].body, /未找到常用设置目录/);
+    assert.ok(w.tool_cards.every(item => item.command !== 'settings-panel'));
+    scene('设置读取出错');
+    assert.match(w.tool_cards[0].body, /未能读取设置/);
+    run('settings-root');
+    settings.folder(w, 'directory');
+    accept();
+    assert.match(w.tool_cards[0].body, /修改可以另存为副本/);
+});
+
+test('does not confirm incomplete recovery, and records accepted recovery only in the sample', () => {
+    const { w, run, accept, scene } = fixture();
+    scene('核对 · 设置被替换且不完整');
+    run('settings-panel', 'night');
+    accept();
+    assert.equal(w.dialog_title, '核对变动的设置');
+    assert.equal(w.dialog_accept, '返回');
+    assert.match(w.form_rows[2].note, /无法核对/);
+    accept();
+    assert.ok(w.tool_cards.some(item => item.label === '核对上次保存'));
+    scene('核对 · 设置被替换且完整');
+    run('settings-panel', 'night');
+    accept();
+    assert.equal(w.dialog_accept, '保留完整现值');
+    accept();
+    assert.match(w.status, /两份旧备份/);
+    assert.ok(w.tool_cards.every(item => item.label !== '核对上次保存'));
+});
+
+test('updates switches in place and preserves both draft and unset state', () => {
+    const { w, settings, run, accept, find } = fixture();
+    run('settings-panel', 'hud');
+    const rows = w.form_rows;
+    assert.equal(find('interaction-hint').index, -1);
+    assert.equal(find('hit-feed').index, 0);
+    settings.change(w, 'hit-feed', '1');
+    assert.equal(w.form_rows, rows);
+    assert.equal(find('hit-feed').index, 1);
+    settings.filter(w, '配色');
+    assert.equal(find('hit-feed'), undefined);
+    settings.filter(w, '');
+    assert.equal(find('hit-feed').index, 1);
+    accept();
+    settings.finish(w, false);
+    assert.equal(find('hit-feed').index, 1);
+    settings.finish(w, false);
+    run('settings-panel', 'hud');
+    assert.equal(find('hit-feed').index, 0);
+    settings.change(w, 'hit-feed', '1');
+    accept();
+    accept();
+    run('settings-panel', 'hud');
+    assert.equal(find('hit-feed').index, 1);
+    assert.equal(find('interaction-hint').index, -1);
+});
+
+test('numbers only the visible choices of the MOD multi group', () => {
+    const { w, settings, run, find } = fixture();
+    run('settings-panel', 'hud');
+    const keys = ['markers-objective', 'markers-supply', 'markers-alert'];
+    assert.deepEqual(keys.map(key => find(key).group_pos), [1, 2, 3]);
+    assert.equal(find('hit-feed').group_pos, 0);
+    settings.filter(w, '补给箱');
+    assert.equal(find('markers-supply').group_pos, 1);
+    assert.equal(find('markers-alert'), undefined);
+    settings.change(w, 'markers-supply', '0');
+    assert.equal(find('markers-supply').group_pos, 1);
+    settings.filter(w, '');
+    assert.equal(find('markers-supply').group_pos, 2);
+    assert.equal(find('markers-supply').checked, false);
+});
+
+test('steps the draft exactly and keeps invalid input, limits and cancel intact', () => {
+    const { w, settings, run, accept, find } = fixture();
+    run('settings-panel', 'hud');
+    const key = 'hud-scale';
+    const model = w.form_rows;
+    assert.equal(find(key).steppable, true);
+    assert.equal(find('squad-label').steppable, false);
+    settings.step(w, key, 1);
+    assert.equal(find(key).text, '1.1');
+    settings.step(w, key, 1);
+    assert.equal(find(key).text, '1.2');
+    assert.equal(w.form_rows, model);
+    settings.change(w, key, '1.25');
+    assert.equal(find(key).can_decrease, false);
+    assert.equal(find(key).can_increase, false);
+    settings.step(w, key, 1);
+    assert.equal(find(key).text, '1.25');
+    settings.change(w, key, '2.0');
+    assert.equal(find(key).can_increase, false);
+    assert.equal(find(key).can_decrease, true);
+    settings.step(w, key, 1);
+    assert.equal(find(key).text, '2.0');
+    settings.step(w, key, -1);
+    assert.equal(find(key).text, '1.9');
+    settings.change(w, key, '0.5');
+    assert.equal(find(key).can_decrease, false);
+    assert.equal(find(key).can_increase, true);
+    settings.step(w, key, -1);
+    assert.equal(find(key).text, '0.5');
+    accept();
+    settings.finish(w, false);
+    assert.equal(find(key).text, '0.5');
+    settings.finish(w, false);
+    run('settings-panel', 'hud');
+    assert.equal(find(key).text, '1.0');
+    settings.step(w, key, 1);
+    accept();
+    accept();
+    run('settings-panel', 'hud');
+    assert.equal(find(key).text, '1.1');
+});
+
+test('round-trip steps restore the initial spelling without a save confirmation', () => {
+    const { w, settings, run, accept, find } = fixture();
+    const key = 'hud-scale';
+    run('settings-panel', 'hud');
+    settings.step(w, key, 1);
+    assert.equal(find(key).text, '1.1');
+    settings.step(w, key, -1);
+    assert.equal(find(key).text, '1.0');
+    accept();
+    assert.equal(w.dialog, '');
+    assert.match(w.status, /设置没有变化/);
+    run('settings-panel', 'hud');
+    settings.change(w, key, '1');
+    accept();
+    assert.equal(w.dialog_title, '保存到游戏设置？');
+});

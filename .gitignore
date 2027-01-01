@@ -1,0 +1,14 @@
+/target/
+/dist/
+/Data/
+**/bin/
+**/obj/
+.codex-tmp/
+/tools/ui-preview/node_modules/
+*.user
+*.suo
+.vs/
+
+# Local tooling and worktrees
+.noodle/
+.worktrees/

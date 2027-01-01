@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      source-sha:
+        description: Exact source commit to test
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_VERSION: '1.96.0'
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  DOTNET_NOLOGO: '1'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.source-sha == '' && github.event_name != 'workflow_dispatch' }}
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine test scope
+        id: scope
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          full=true
+          if [[ -z $SOURCE_SHA && $GITHUB_EVENT_NAME != workflow_dispatch ]] &&
+             [[ $BASE_SHA =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null &&
+             git diff --quiet "$BASE_SHA" HEAD -- . ':(exclude)docs/**' ':(exclude)README.md' &&
+             git diff --quiet "$BASE_SHA" HEAD -- 'docs/便携版说明.txt' 'docs/THIRD-PARTY.txt'; then
+            full=false
+          fi
+          printf 'full=%s\n' "$full" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Test Windows x64
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Check out CI scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check out source to test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source-sha || github.sha }}
+          path: app-source
+          persist-credentials: false
+
+      - name: Confirm the source commit
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha || github.sha }}
+        run: |
+          test "$(git -C app-source rev-parse HEAD)" = "$SOURCE_SHA"
+          printf 'Test source: %s\n' "$SOURCE_SHA"
+
+      - name: Cache development registry archives
+        if: ${{ inputs.source-sha == '' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cargo/registry/cache
+          key: cargo-registry-windows-2025-${{ env.RUST_VERSION }}-${{ hashFiles('app-source/Cargo.lock', 'app-source/desktop-host/Cargo.lock') }}
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@baa11fbfe1d6520db94683bd5c7a3818018e4309 # v5.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Set up Windows test directory
+        shell: pwsh
+        run: ./tools/setup-windows-ci.ps1
+
+      - name: Test Windows core
+        working-directory: app-source
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +$env:RUST_VERSION test --locked --target x86_64-pc-windows-msvc
+
+      - name: Test and build Windows desktop host
+        working-directory: app-source/desktop-host
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo +$env:RUST_VERSION test --locked --target x86_64-pc-windows-msvc
+          cargo +$env:RUST_VERSION build --locked --target x86_64-pc-windows-msvc
+          $hostPath = Join-Path (Get-Location).Path 'target/x86_64-pc-windows-msvc/debug/divecrate-host.exe'
+          "DIVECRATE_HOST_PATH=$hostPath" >> $env:GITHUB_ENV
+
+      - name: Build and self-test the Windows WPF desktop
+        working-directory: app-source/desktop-wpf
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet restore DiveCrate.csproj --locked-mode
+          dotnet build DiveCrate.csproj -c Release --no-restore -p:DesktopTests=true "-p:HostPath=$env:DIVECRATE_HOST_PATH"
+          dotnet bin/Release/net10.0-windows/win-x64/DiveCrate.dll --self-test
+
+      - name: Check style and lint both Rust manifests
+        working-directory: app-source
+        shell: bash
+        run: |
+          rustup component add --toolchain "$RUST_VERSION" rustfmt clippy
+          cargo "+$RUST_VERSION" fmt --all --check
+          cargo "+$RUST_VERSION" fmt --manifest-path desktop-host/Cargo.toml --all --check
+          cargo "+$RUST_VERSION" clippy --locked --all-targets
+          cd desktop-host
+          cargo "+$RUST_VERSION" clippy --locked --all-targets
+
+  required:
+    name: CI required checks
+    needs: [scope, test]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          FULL: ${{ needs.scope.outputs.full }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          test "$SCOPE_RESULT" = success
+          case "$FULL:$TEST_RESULT" in
+            true:success) printf 'Windows tests and Rust checks passed.\n' ;;
+            false:skipped) printf 'Documentation-only change; no executable or packaged inputs changed.\n' ;;
+            *) printf 'Required test result is missing or unsuccessful: %s:%s\n' "$FULL" "$TEST_RESULT" >&2; exit 1 ;;
+          esac
